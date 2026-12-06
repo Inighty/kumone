@@ -1,0 +1,184 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - ".github/workflows/sync-upstream.yml"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create GitHub Release with unsigned IPA"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned iOS IPA
+    if: github.repository != 'missuo/kumone'
+    # Keep aligned with upstream release.yml (iOS 27.1 SDK on xcode-27).
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # full history: build number = commit count
+
+      - name: Derive version and build metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version="$(grep -m1 -E '^## [0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | awk '{print $2}' || true)"
+          if [[ -z "${version}" ]]; then
+            version="0.3.38"
+          fi
+
+          build_number="$(git rev-list --count HEAD)"
+          short_sha="$(git rev-parse --short HEAD)"
+          tag="v${version}-build.${build_number}"
+          ipa_name="Kumone-iOS-${version}-build.${build_number}.ipa"
+
+          {
+            echo "VERSION=${version}"
+            echo "BUILD_NUMBER=${build_number}"
+            echo "SHORT_SHA=${short_sha}"
+            echo "RELEASE_TAG=${tag}"
+            echo "IPA_NAME=${ipa_name}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Derived version=${version}, build=${build_number}, tag=${tag}, ipa=${ipa_name}"
+
+      - name: Build unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+          xcodebuild -workspace ios/KumoneIOS.xcworkspace -scheme KumoneIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "${RUNNER_TEMP}/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" \
+            MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            build
+
+          app_path="${RUNNER_TEMP}/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
+          if [[ ! -d "${app_path}" ]]; then
+            echo "::error::Expected KumoneIOS.app at ${app_path}"
+            find "${RUNNER_TEMP}/ios-dd/Build/Products" -maxdepth 3 || true
+            exit 1
+          fi
+
+          rm -rf "${RUNNER_TEMP}/payload"
+          mkdir -p "${RUNNER_TEMP}/payload/Payload"
+          cp -R "${app_path}" "${RUNNER_TEMP}/payload/Payload/"
+          rm -f "${RUNNER_TEMP}/payload/Payload/KumoneIOS.app/embedded.mobileprovision"
+          find "${RUNNER_TEMP}/payload/Payload" -name "_CodeSignature" -type d -exec rm -rf {} +
+
+          (cd "${RUNNER_TEMP}/payload" && zip -qry "${GITHUB_WORKSPACE}/dist/${IPA_NAME}" Payload)
+          (cd dist && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          ls -lh dist/
+
+      - name: Prepare release notes and AltStore source
+        env:
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sha256="$(cut -d' ' -f1 "dist/${IPA_NAME}.sha256")"
+          recent_commits="$(git log --no-merges --oneline -n 15 | sed 's/^/- /')"
+          upstream_notes="$(Scripts/release-notes.sh "${VERSION}" 2>/dev/null || true)"
+
+          {
+            echo "### Kumone iOS (Unsigned IPA)"
+            echo ""
+            echo "- **Version**: \`${VERSION}\` (Build \`${BUILD_NUMBER}\`)"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            echo "- **SHA-256**: \`${sha256}\`"
+            echo "- **Signing**: Unsigned (\`CODE_SIGNING_ALLOWED=NO\`) — install with TrollStore, AltStore, SideStore, Sideloadly, or Xcode."
+            echo ""
+            echo "#### Recent Commits"
+            echo "${recent_commits}"
+            if [[ -n "${upstream_notes}" ]]; then
+              echo ""
+              echo "---"
+              echo ""
+              echo "#### Upstream Changelog (${VERSION})"
+              echo "${upstream_notes}"
+            fi
+          } > "${RUNNER_TEMP}/notes.md"
+
+          download_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${IPA_NAME}"
+          if BUILD_NUMBER="${BUILD_NUMBER}" bash Scripts/altstore-source.sh \
+            "${VERSION}" "dist/${IPA_NAME}" "${RUNNER_TEMP}/notes.md" \
+            > "${RUNNER_TEMP}/altstore.raw.json"; then
+            jq --arg url "${download_url}" \
+              '.apps[0].versions[0].downloadURL = $url' \
+              "${RUNNER_TEMP}/altstore.raw.json" > dist/altstore.json
+          else
+            echo "::warning::Scripts/altstore-source.sh failed; skipping altstore.json generation."
+          fi
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: kumone-ios-unsigned-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+            dist/altstore.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        if: github.event_name != 'workflow_dispatch' || inputs.create_release != false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          assets=("dist/${IPA_NAME}" "dist/${IPA_NAME}.sha256")
+          if [[ -f "dist/altstore.json" ]]; then
+            assets+=("dist/altstore.json")
+          fi
+
+          if gh release view "${RELEASE_TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${assets[@]}" --repo "${REPO}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${assets[@]}" \
+              --repo "${REPO}" \
+              --target "${GITHUB_SHA}" \
+              --title "Kumone iOS ${VERSION} (Build ${BUILD_NUMBER})" \
+              --notes-file "${RUNNER_TEMP}/notes.md"
+          fi
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Kumone Unsigned iOS IPA"
+            echo "- **Version**: \`${VERSION:-unknown}\` (Build \`${BUILD_NUMBER:-unknown}\`)"
+            echo "- **Tag**: \`${RELEASE_TAG:-unknown}\`"
+            echo "- **IPA**: \`${IPA_NAME:-unknown}\`"
+            if [[ -f "dist/${IPA_NAME:-missing}.sha256" ]]; then
+              echo "- **SHA-256**: \`$(cut -d' ' -f1 "dist/${IPA_NAME}.sha256")\`"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

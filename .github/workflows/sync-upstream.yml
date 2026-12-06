@@ -10,8 +10,13 @@ on:
         description: "Test merge only without pushing to main"
         type: boolean
         default: false
+      trigger_ipa:
+        description: "Trigger unsigned iOS IPA build after syncing updates"
+        type: boolean
+        default: true
 
 permissions:
+  actions: write
   contents: write
   issues: write
 
@@ -42,6 +47,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' || secrets.SYNC_TOKEN != '' }}
           DRY_RUN: ${{ inputs.dry_run == true }}
+          TRIGGER_IPA: ${{ inputs.trigger_ipa != false }}
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -187,6 +193,11 @@ jobs:
 
           git push origin HEAD:main
           merged_sha="$(git rev-parse HEAD)"
+
+          if [[ "${HAS_SYNC_PAT}" != "true" && "${TRIGGER_IPA}" == "true" ]]; then
+            gh workflow run ios-unsigned-ipa.yml --repo "${REPO}" --ref main || \
+              echo "::warning::Failed to dispatch ios-unsigned-ipa.yml automatically."
+          fi
 
           {
             printf 'Synced **%s** commit(s) from `%s@%s` (`%s`) -> `%s`.\n\n' \
