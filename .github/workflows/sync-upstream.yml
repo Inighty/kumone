@@ -1,0 +1,201 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Run every 6 hours at minute 23 UTC
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test merge only without pushing to main"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: missuo/kumone
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Sync with missuo/kumone
+    if: github.repository != 'missuo/kumone'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.SYNC_TOKEN || github.token }}
+
+      - name: Sync upstream changes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' || secrets.SYNC_TOKEN != '' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --no-tags --quiet
+
+          base_sha="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          upstream_short="$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")"
+          commit_count="$(git rev-list --count "${base_sha}..${upstream_sha}")"
+
+          if [[ "${commit_count}" -eq 0 ]]; then
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_short})."
+            printf 'Already up to date with `%s@%s` (`%s`).\n' \
+              "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          tracking_tag="<!-- sync-upstream-tracking -->"
+          marker="<!-- sync-failed:${base_sha}:${upstream_sha} -->"
+
+          find_open_issue_by_marker() {
+            local target="$1"
+            gh issue list --repo "${REPO}" --state open --limit 50 --json number,body \
+              | jq -r --arg tag "${target}" '[.[] | select(.body | contains($tag))][0].number // empty'
+          }
+
+          report_failure_issue() {
+            local title="$1"
+            local body_file="$2"
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              return 0
+            fi
+            local existing
+            existing="$(find_open_issue_by_marker "${tracking_tag}" || true)"
+            if [[ -n "${existing}" ]]; then
+              gh issue comment "${existing}" --repo "${REPO}" --body-file "${body_file}"
+            else
+              gh issue create --repo "${REPO}" --title "${title}" --body-file "${body_file}"
+            fi
+          }
+
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            already_reported="$(find_open_issue_by_marker "${marker}" || true)"
+            if [[ -n "${already_reported}" ]]; then
+              echo "Skipping scheduled retry: issue #${already_reported} already tracks ${base_sha:0:8} + ${upstream_short}."
+              printf 'Skipping scheduled retry: issue #%s already tracks `%s` + `%s`.\n' \
+                "${already_reported}" "${base_sha:0:8}" "${upstream_short}" >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+          fi
+
+          commits_md="$(git log --first-parent --oneline -n 20 "${base_sha}..${upstream_sha}" | sed 's/^/- /')"
+
+          merge_msg="Merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_short})
+
+          Synced ${commit_count} commit(s) from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}."
+
+          if ! git merge --no-ff -m "${merge_msg}" "${upstream_sha}"; then
+            conflicts="$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')"
+            git merge --abort || true
+            cat > "${RUNNER_TEMP}/sync-failure.md" <<EOF
+          ## 上游自动合并出现代码冲突
+
+          - **上游仓库**: \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${upstream_short}\`)
+          - **新增提交数**: ${commit_count}
+          - **当前 main**: \`${base_sha:0:8}\`
+          - **运行日志**: ${RUN_URL}
+
+          ### 冲突文件
+          ${conflicts}
+
+          ### 上游主要更新（最多展示 20 条）
+          ${commits_md}
+
+          ### 处理建议
+          在本地执行以下命令解决冲突并推送：
+          \`\`\`bash
+          git fetch upstream ${UPSTREAM_BRANCH}
+          git merge upstream/${UPSTREAM_BRANCH}
+          git push origin main
+          \`\`\`
+
+          ${tracking_tag}
+          ${marker}
+          EOF
+            cat "${RUNNER_TEMP}/sync-failure.md" >> "${GITHUB_STEP_SUMMARY}"
+            report_failure_issue "Upstream sync conflict (${upstream_short})" "${RUNNER_TEMP}/sync-failure.md"
+            exit 1
+          fi
+
+          wf_changes="$(git diff --name-only "${base_sha}..HEAD" -- .github/workflows/ || true)"
+          if [[ -n "${wf_changes}" && "${HAS_SYNC_PAT}" != "true" ]]; then
+            wf_list="$(printf '%s\n' "${wf_changes}" | sed 's/^/- `/; s/$/`/')"
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              printf 'Dry run: clean merge of %s commit(s) from `%s@%s` (`%s`), but workflow files changed:\n%s\n' \
+                "${commit_count}" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}" "${wf_list}" >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+            cat > "${RUNNER_TEMP}/sync-failure.md" <<EOF
+          ## 上游变更涉及 GitHub Workflows，需手动推送或配置 SYNC_PAT
+
+          上游 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`（\`${upstream_short}\`，共 ${commit_count} 个提交）可以无冲突合并，但包含以下工作流文件变更：
+          ${wf_list}
+
+          默认 \`GITHUB_TOKEN\` 无权推送 \`.github/workflows/\` 文件，因此已中止自动推送。
+
+          ### 处理方式（任选其一）
+          1. 本地同步推送：
+             \`\`\`bash
+             git fetch upstream ${UPSTREAM_BRANCH}
+             git merge upstream/${UPSTREAM_BRANCH}
+             git push origin main
+             \`\`\`
+          2. 在仓库 **Settings → Secrets and variables → Actions** 中添加具备 \`repo\` 与 \`workflow\` 权限的 \`SYNC_PAT\`（或 \`SYNC_TOKEN\`），然后重新运行工作流。
+
+          - **运行日志**: ${RUN_URL}
+
+          ${tracking_tag}
+          ${marker}
+          EOF
+            cat "${RUNNER_TEMP}/sync-failure.md" >> "${GITHUB_STEP_SUMMARY}"
+            report_failure_issue "Upstream sync paused: workflow files changed (${upstream_short})" "${RUNNER_TEMP}/sync-failure.md"
+            exit 1
+          fi
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            {
+              printf 'Dry run: clean merge verified for **%s** commit(s) from `%s@%s` (`%s`).\n\n' \
+                "${commit_count}" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}"
+              printf '### Upstream Commits\n%s\n' "${commits_md}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          git push origin HEAD:main
+          merged_sha="$(git rev-parse HEAD)"
+
+          {
+            printf 'Synced **%s** commit(s) from `%s@%s` (`%s`) -> `%s`.\n\n' \
+              "${commit_count}" "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}" "${upstream_short}" "${merged_sha:0:8}"
+            printf '### Upstream Commits\n%s\n' "${commits_md}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          open_issue="$(find_open_issue_by_marker "${tracking_tag}" || true)"
+          if [[ -n "${open_issue}" ]]; then
+            gh issue close "${open_issue}" --repo "${REPO}" \
+              --comment "Upstream sync recovered: merged \`${UPSTREAM_REPO}@${upstream_short}\` into \`main\` (\`${merged_sha:0:8}\`)." || true
+          fi
