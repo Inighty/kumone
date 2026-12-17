@@ -92,9 +92,11 @@ jobs:
             local existing
             existing="$(find_open_issue_by_marker "${tracking_tag}" || true)"
             if [[ -n "${existing}" ]]; then
-              gh issue comment "${existing}" --repo "${REPO}" --body-file "${body_file}"
+              gh issue comment "${existing}" --repo "${REPO}" --body-file "${body_file}" || \
+                echo "::warning::Failed to comment on tracking issue #${existing}."
             else
-              gh issue create --repo "${REPO}" --title "${title}" --body-file "${body_file}"
+              gh issue create --repo "${REPO}" --title "${title}" --body-file "${body_file}" || \
+                echo "::warning::Failed to create failure issue (issues may be disabled)."
             fi
           }
 

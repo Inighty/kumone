@@ -1,49 +1,37 @@
 import Foundation
 import os.log
 
-/// Resolves gray tracks from the direct pyncmd source, then built-in search
-/// providers when pyncmd cannot serve the original song ID.
+/// Resolves gray tracks through the enabled third-party sources, in the
+/// user's order (`AudioSourceLineup`): the direct pyncmd source, the built-in
+/// search providers and any imported custom source scripts.
+///
+/// Only consulted once the service itself has refused a song (or offers a
+/// trial) — callers own that rule and the cache precedence around it.
 enum UnblockService {
     private static let log = Logger(subsystem: "sb.moe.kumone", category: "audio-source")
-    private static let fallbackProviders: [any AudioSourceProvider] = [
-        KugouAudioSourceProvider(),
-        KuwoAudioSourceProvider(),
-    ]
-    private static let pyncmdUserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
-    private static let pyncmdHeaders = [
-        "Referer": "https://music.gdstudio.xyz/",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-    ]
+    private static let httpClient = AudioSourceClient.shared
 
     struct Resolution {
         let source: ResolvedAudioSource?
         let attemptedSources: Set<AudioSourceID>
     }
 
+    /// Asks `providers` in order, skipping those already attempted, and
+    /// returns the first source found. A provider that throws (a custom
+    /// script included) is logged and passed over.
     static func resolve(
         _ track: Track,
-        enabledSources: Set<AudioSourceID>,
-        excluding attemptedSources: Set<AudioSourceID>,
-        httpClient: AudioSourceClient = .shared
+        providers: [any AudioSourceProvider],
+        excluding attemptedSources: Set<AudioSourceID>
     ) async -> Resolution {
         var newlyAttemptedSources = Set<AudioSourceID>()
-        guard !Task.isCancelled else { return Resolution(source: nil, attemptedSources: []) }
-        if enabledSources.contains(.pyncmd), !attemptedSources.contains(.pyncmd) {
-            newlyAttemptedSources.insert(.pyncmd)
-            do {
-                return Resolution(
-                    source: try await pyncmd(track, using: httpClient),
-                    attemptedSources: newlyAttemptedSources
-                )
-            } catch {
-                if Task.isCancelled { return Resolution(source: nil, attemptedSources: newlyAttemptedSources) }
-                logFailure(source: .pyncmd, operation: "resolve", error: error)
-            }
-        }
-
-        for provider in fallbackProviders where enabledSources.contains(provider.id)
-            && !attemptedSources.contains(provider.id) {
+        // Only pyncmd looks a song up by its NetEase id; every other source
+        // matches by name and artist, which a podcast episode has none of in
+        // their catalogs, so whatever they matched would be some other
+        // recording (#133).
+        for provider in providers where !attemptedSources.contains(provider.id)
+            && !newlyAttemptedSources.contains(provider.id)
+            && (!track.isProgram || provider.id == .pyncmd) {
             guard !Task.isCancelled else { break }
             newlyAttemptedSources.insert(provider.id)
             do {
@@ -58,23 +46,31 @@ enum UnblockService {
         return Resolution(source: nil, attemptedSources: newlyAttemptedSources)
     }
 
-    private static func pyncmd(_ track: Track, using httpClient: AudioSourceClient) async throws -> ResolvedAudioSource {
+    /// The built-in providers in default order.
+    static let builtInProviders: [any AudioSourceProvider] = [
+        PyncmdAudioSourceProvider(),
+        KugouAudioSourceProvider(),
+        KuwoAudioSourceProvider(),
+    ]
+
+    static func builtInProvider(for id: AudioSourceID) -> (any AudioSourceProvider)? {
+        builtInProviders.first { $0.id == id }
+    }
+
+    fileprivate static func pyncmd(_ track: Track) async throws -> ResolvedAudioSource {
         let urlString = "https://music-api.gdstudio.xyz/api.php?types=url&source=\(Upstream.tag)&id=\(track.id)&br=320"
         let data = try await httpClient.data(
             from: urlString,
             source: .pyncmd,
-            operation: "resolve",
-            userAgent: pyncmdUserAgent,
-            headers: pyncmdHeaders
+            operation: "resolve"
         )
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AudioSourceProviderError.invalidResponse
         }
-        let bitrate = (object["br"] as? Int) ?? (object["br"] as? String).flatMap { Int($0) }
-        guard let bitrate, bitrate > 0 else {
+        guard let bitrate = object["br"] as? Int, bitrate > 0 else {
             throw AudioSourceProviderError.missingBitrate
         }
-        guard let urlValue = object["url"] as? String, !urlValue.isEmpty else {
+        guard let urlValue = object["url"] as? String else {
             throw AudioSourceProviderError.missingStreamURL
         }
         guard let url = URL(string: urlValue.replacingOccurrences(of: "http://", with: "https://")) else {
@@ -87,5 +83,15 @@ enum UnblockService {
         log.error(
             "source=\(source.rawValue, privacy: .public) operation=\(operation, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
         )
+    }
+}
+
+/// The direct source: resolves the service's own song ID, no search.
+struct PyncmdAudioSourceProvider: AudioSourceProvider {
+    let id: AudioSourceID = .pyncmd
+    let displayName = AudioSourceID.pyncmd.displayName
+
+    func resolve(track: Track) async throws -> ResolvedAudioSource? {
+        try await UnblockService.pyncmd(track)
     }
 }

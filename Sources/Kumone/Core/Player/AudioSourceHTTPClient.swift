@@ -43,32 +43,21 @@ struct AudioSourceClient {
         from urlString: String,
         source: AudioSourceID,
         operation: String,
-        userAgent: String = "Mozilla/5.0",
-        headers: [String: String] = [:]
+        userAgent: String = "Mozilla/5.0"
     ) async throws -> Data {
         guard let url = URL(string: urlString) else { throw AudioSourceError.invalidURL }
-        return try await data(
-            from: url,
-            source: source,
-            operation: operation,
-            userAgent: userAgent,
-            headers: headers
-        )
+        return try await data(from: url, source: source, operation: operation, userAgent: userAgent)
     }
 
     func data(
         from url: URL,
         source: AudioSourceID,
         operation: String,
-        userAgent: String = "Mozilla/5.0",
-        headers: [String: String] = [:]
+        userAgent: String = "Mozilla/5.0"
     ) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        for (field, value) in headers {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
         return try await execute(request, source: source, operation: operation)
     }
 
