@@ -678,6 +678,7 @@
 "今日推荐" = "Today’s Picks";
 "关闭随机播放" = "Turn Off Shuffle";
 "下载失败：%@" = "Download failed: %@";
+"无法写入本地文件（%@ %@），请检查存储权限后重试" = "Cannot write local file (%@ %@). Check storage permissions and try again.";
 "下载失败（%@ %@），请检查网络或账号权限后重试" = "Download failed (%@ %@). Check your network or account access and try again";
 
 /* Song comments */

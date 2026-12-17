@@ -9,18 +9,43 @@ struct CompletedDownload: Codable {
 
 enum DownloadFileProtection {
     static func prepareDirectory(_ url: URL) throws {
+        #if os(iOS)
+        let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: attributes)
+        relaxIntermediateProtection(to: url)
+        #else
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        try protect(url)
+        #endif
+        protect(url)
     }
-    static func protect(_ url: URL) throws {
+
+    static func protect(_ url: URL) {
         var url = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        try url.setResourceValues(values)
+        try? url.setResourceValues(values)
         #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
         #endif
     }
+
+    #if os(iOS)
+    /// Ensure ancestors inside Application Support do not retain Class A protection
+    /// when a download completes while the device is locked.
+    private static func relaxIntermediateProtection(to url: URL) {
+        let root = KumonePaths.applicationSupport.standardizedFileURL
+        let target = url.standardizedFileURL
+        guard target.path == root.path || target.path.hasPrefix(root.path + "/") else { return }
+        var current = target
+        while current.path.count >= root.path.count {
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: current.path)
+            if current == root { break }
+            current = current.deletingLastPathComponent()
+        }
+        let parent = root.deletingLastPathComponent()
+        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: parent.path)
+    }
+    #endif
 }
 
 enum DownloadTransportEvent {
@@ -39,9 +64,14 @@ protocol DownloadTransport: AnyObject {
     func restoreTasks() async -> [String: Int64]
     func completedDownloads() throws -> [CompletedDownload]
     func start(resource: OfflineAudioResource, token: String, allowsMetered: Bool, resumeData: Data?)
+    func enableInProcessFallback()
     func pause(token: String) async -> Data?
     func cancel(token: String)
     func acknowledge(_ receipt: CompletedDownload)
+}
+
+extension DownloadTransport {
+    func enableInProcessFallback() {}
 }
 
 /// The delegate first moves system temporary files into a durable inbox. The
@@ -69,11 +99,12 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
             let fileName = "\(token).audio"
             let destination = inbox.appendingPathComponent(fileName)
             if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-            try FileManager.default.moveItem(at: location, to: destination)
-            try DownloadFileProtection.protect(destination)
+            try Self.stageDownloadedFile(from: location, to: destination)
+            DownloadFileProtection.protect(destination)
             let receipt = CompletedDownload(token: token, statusCode: response.statusCode, mimeType: response.mimeType, fileName: fileName)
-            try JSONEncoder().encode(receipt).write(to: inbox.appendingPathComponent("\(token).json"), options: .atomic)
-            try DownloadFileProtection.protect(inbox.appendingPathComponent("\(token).json"))
+            let receiptURL = inbox.appendingPathComponent("\(token).json")
+            try JSONEncoder().encode(receipt).write(to: receiptURL, options: .atomic)
+            DownloadFileProtection.protect(receiptURL)
             continuation.yield(.finished(receipt))
         } catch {
             let error = error as NSError
@@ -114,6 +145,18 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
         let parts = value.split(separator: ".")
         return parts.count == 2 && parts.allSatisfy { UUID(uuidString: String($0)) != nil }
     }
+
+    /// Copy out of `nsurlsessiond`'s temporary directory so moving never mutates
+    /// daemon-owned paths or carries over restrictive attributes; fall back to
+    /// move only when the copy hits out-of-space.
+    private static func stageDownloadedFile(from source: URL, to destination: URL) throws {
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: source, to: destination)
+        }
+    }
 }
 
 @MainActor
@@ -122,15 +165,28 @@ final class BackgroundDownloadTransport: DownloadTransport {
     let events: AsyncStream<DownloadTransportEvent>
     let inbox: URL
     private let session: URLSession
+    private var fallbackSession: URLSession?
+    private let hasBackgroundIdentifier: Bool
+    private var useInProcessFallback = false
     private let delegate: DownloadSessionDelegate
+    private let delegateQueue: OperationQueue
     private var tasks: [String: URLSessionDownloadTask] = [:]
 
     init(inbox: URL, backgroundIdentifier: String? = BackgroundDownloadTransport.identifier) {
         self.inbox = inbox
+        self.hasBackgroundIdentifier = backgroundIdentifier != nil
         let stream = AsyncStream<DownloadTransportEvent>.makeStream()
         events = stream.stream
         delegate = DownloadSessionDelegate(inbox: inbox, continuation: stream.continuation)
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        delegateQueue = queue
         let config = backgroundIdentifier.map(URLSessionConfiguration.background(withIdentifier:)) ?? .ephemeral
+        Self.configure(config)
+        session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+    }
+
+    private static func configure(_ config: URLSessionConfiguration) {
         config.waitsForConnectivity = true
         config.isDiscretionary = false
         config.httpMaximumConnectionsPerHost = 2
@@ -138,9 +194,20 @@ final class BackgroundDownloadTransport: DownloadTransport {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+    }
+
+    func enableInProcessFallback() {
+        useInProcessFallback = true
+    }
+
+    private var activeSession: URLSession {
+        guard useInProcessFallback else { return session }
+        if let fallbackSession { return fallbackSession }
+        let config: URLSessionConfiguration = hasBackgroundIdentifier ? .default : .ephemeral
+        Self.configure(config)
+        let created = URLSession(configuration: config, delegate: delegate, delegateQueue: delegateQueue)
+        fallbackSession = created
+        return created
     }
 
     func restoreTasks() async -> [String: Int64] {
@@ -173,7 +240,8 @@ final class BackgroundDownloadTransport: DownloadTransport {
         request.allowsExpensiveNetworkAccess = allowsMetered
         request.allowsConstrainedNetworkAccess = allowsMetered
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
+        let target = activeSession
+        let task = resumeData.map { target.downloadTask(withResumeData: $0) } ?? target.downloadTask(with: request)
         task.taskDescription = token
         tasks[token] = task
         task.resume()
@@ -196,6 +264,7 @@ final class BackgroundDownloadTransport: DownloadTransport {
 
     func shutdown() {
         session.invalidateAndCancel()
+        fallbackSession?.invalidateAndCancel()
         delegate.continuation.finish()
     }
 }

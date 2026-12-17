@@ -129,14 +129,9 @@ actor OfflineMetadataStore {
     }
 
     private func write(_ data: Data, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try DownloadFileProtection.prepareDirectory(url.deletingLastPathComponent())
         try data.write(to: url, options: .atomic)
-        var directory = directory
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try directory.setResourceValues(values)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
-        #endif
+        DownloadFileProtection.protect(directory)
+        DownloadFileProtection.protect(url)
     }
 }

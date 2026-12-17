@@ -136,7 +136,7 @@ actor DownloadCatalogStore {
         if let data {
             try DownloadFileProtection.prepareDirectory(directory)
             try data.write(to: resumeURL(jobID), options: .atomic)
-            try DownloadFileProtection.protect(resumeURL(jobID))
+            DownloadFileProtection.protect(resumeURL(jobID))
         } else if FileManager.default.fileExists(atPath: resumeURL(jobID).path) {
             try FileManager.default.removeItem(at: resumeURL(jobID))
         }

@@ -129,6 +129,6 @@ actor PlaylistSnapshotStore {
     private func write(_ snapshot: PlaylistSnapshot, to url: URL) throws {
         try DownloadFileProtection.prepareDirectory(url.deletingLastPathComponent())
         try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-        try DownloadFileProtection.protect(url)
+        DownloadFileProtection.protect(url)
     }
 }

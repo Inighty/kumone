@@ -143,7 +143,7 @@ actor OfflineStore {
             guard let current = try db.record(id: id), current.state == .verifying else { throw CancellationError() }
             record = current
             try FileManager.default.moveItem(at: staging, to: audioURL(record))
-            try protect(audioURL(record))
+            DownloadFileProtection.protect(audioURL(record))
             record.state = .complete
             record.verifiedModificationDate = try audioURL(record).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
             try db.save(record)
@@ -313,7 +313,7 @@ actor OfflineStore {
                 do {
                     try OfflineAudioValidator.validate(url: candidate, descriptor: record.descriptor)
                     if candidate != final { try FileManager.default.moveItem(at: candidate, to: final) }
-                    try protect(final)
+                    DownloadFileProtection.protect(final)
                     record.state = .complete
                     record.verifiedModificationDate = try final.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                     try db.save(record)
@@ -371,17 +371,6 @@ actor OfflineStore {
     }
 
     private func makeDirectory(_ url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        try protect(url)
-    }
-
-    private func protect(_ url: URL) throws {
-        var url = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try url.setResourceValues(values)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
-        #endif
+        try DownloadFileProtection.prepareDirectory(url)
     }
 }

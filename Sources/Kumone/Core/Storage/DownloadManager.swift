@@ -155,6 +155,10 @@ final class DownloadManager: ObservableObject {
     private var libraryMergedTrackIDs: Set<Int> = []
     private var batchOperations = 0
     private var preparationSuspended = false
+    private var inProcessFallback = false
+    private var inProcessAttemptTokens: Set<String> = []
+    private var inProcessResumeJobIDs: Set<UUID> = []
+    private var retriedInProcess: Set<UUID> = []
     private var foregroundObserver: NSObjectProtocol?
     /// Weak so an entry dies with the last row showing it; the view that asked
     /// for it holds the only strong reference.
@@ -283,6 +287,7 @@ final class DownloadManager: ObservableObject {
             cancelNetworkRetry(job.id)
             workers.removeValue(forKey: job.id)?.task.cancel()
             if let token = job.token {
+                inProcessAttemptTokens.remove(token)
                 transport.cancel(token: token)
                 Task { await store.releaseDownloadReservation(token: token) }
             }
@@ -390,10 +395,14 @@ final class DownloadManager: ObservableObject {
         try? await persist()
         for (job, stamp) in paused {
             guard let token = job.token else { continue }
+            let wasInProcess = inProcessAttemptTokens.remove(token) != nil
             let data = await transport.pause(token: token)
             await store.releaseDownloadReservation(token: token)
             if let i = index(job.id), catalog.jobs[i].attempt == stamp, catalog.jobs[i].status == .paused {
-                if let data { try? await persistence.saveResumeData(data, jobID: job.id) }
+                if let data {
+                    if wasInProcess { inProcessResumeJobIDs.insert(job.id) }
+                    try? await persistence.saveResumeData(data, jobID: job.id)
+                }
             }
         }
     }
@@ -424,6 +433,11 @@ final class DownloadManager: ObservableObject {
                 continue
             }
             resumed.append(job)
+            if Self.hasPreviousWritePermissionFailure(job) {
+                activateInProcessFallback()
+                inProcessResumeJobIDs.remove(job.id)
+            }
+            retriedInProcess.remove(job.id)
             cancelNetworkRetry(job.id)
             workers.removeValue(forKey: job.id)?.task.cancel()
             if job.status == .cancelled { catalog.jobs[i].resetTransferState() }
@@ -441,9 +455,14 @@ final class DownloadManager: ObservableObject {
         publish()
         try? await persist()
         for job in resumed {
-            if let token = job.token { await store.releaseDownloadReservation(token: token) }
-            // Resume blobs contain the previous request's network restrictions.
-            if (allowsMetered ?? job.allowsMetered) != job.liveTransferAllowsMetered {
+            if let token = job.token {
+                inProcessAttemptTokens.remove(token)
+                await store.releaseDownloadReservation(token: token)
+            }
+            // Resume blobs contain the previous request's network limits or session type.
+            if (allowsMetered ?? job.allowsMetered) != job.liveTransferAllowsMetered
+                || (inProcessFallback && !inProcessResumeJobIDs.contains(job.id)) {
+                inProcessResumeJobIDs.remove(job.id)
                 try? await persistence.saveResumeData(nil, jobID: job.id)
             }
         }
@@ -495,7 +514,12 @@ final class DownloadManager: ObservableObject {
         publish()
         try? await persist()
         for job in cancelled {
-            if let token = job.token { await store.releaseDownloadReservation(token: token) }
+            inProcessResumeJobIDs.remove(job.id)
+            retriedInProcess.remove(job.id)
+            if let token = job.token {
+                inProcessAttemptTokens.remove(token)
+                await store.releaseDownloadReservation(token: token)
+            }
             if deletingTracks.isEmpty {
                 if let assetID = job.assetID { try? await store.removeRetention(id: assetID, owner: job.retentionOwner) }
                 if job.status != .complete, let descriptor = job.descriptor { try? await store.remove(id: descriptor.identity.id) }
@@ -685,10 +709,13 @@ final class DownloadManager: ObservableObject {
             let received = catalog.jobs[i].receivedBytes
             // Resume data embeds the old URL. A CDN switch starts over, so
             // discard it before reserving disk space for the full transfer.
-            if resumeData != nil, catalog.jobs[i].descriptor != resource.descriptor
+            if resumeData != nil,
+               (inProcessFallback && !inProcessResumeJobIDs.contains(job.id))
+                || catalog.jobs[i].descriptor != resource.descriptor
                 || received < 0 || received > resource.descriptor.byteCount
                 || CDNHost.preferred(for: resource.url) != resource.url {
                 resumeData = nil
+                inProcessResumeJobIDs.remove(job.id)
                 try await persistence.saveResumeData(nil, jobID: job.id)
             }
             guard current(job), let i = index(job.id) else { return }
@@ -708,6 +735,7 @@ final class DownloadManager: ObservableObject {
             publish()
             try await persist()
             guard current(job), let i = index(job.id) else { await store.releaseDownloadReservation(token: token); return }
+            if inProcessFallback { inProcessAttemptTokens.insert(token) }
             transport.start(resource: resource, token: token, allowsMetered: catalog.jobs[i].liveTransferAllowsMetered, resumeData: resumeData)
             fetchMetadata(job)
         } catch {
@@ -734,6 +762,7 @@ final class DownloadManager: ObservableObject {
             publish()
             try? await persist()
         case let .finished(receipt):
+            inProcessAttemptTokens.remove(receipt.token)
             guard let i = index(token: receipt.token), catalog.jobs[i].accountScope == accountScope,
                   !catalog.jobs[i].owners.isEmpty, let descriptor = catalog.jobs[i].descriptor else {
                 transport.acknowledge(receipt)
@@ -744,13 +773,7 @@ final class DownloadManager: ObservableObject {
             guard [200, 206].contains(receipt.statusCode), descriptor.identity.format.accepts(mimeType: receipt.mimeType) else {
                 transport.acknowledge(receipt)
                 if [401, 403, 404, 416].contains(receipt.statusCode), job.retries < 1 {
-                    try? await persistence.saveResumeData(nil, jobID: job.id)
-                    guard current(job), let i = index(job.id) else { return }
-                    catalog.jobs[i].retries += 1
-                    catalog.jobs[i].attempt = nil
-                    catalog.jobs[i].status = .queued
-                    await store.releaseDownloadReservation(token: receipt.token)
-                    publish(); try? await persist(); schedule()
+                    await requeue(job, releaseToken: receipt.token)
                 } else { await fail(job: job, error: OfflineAudioError.invalidResponse) }
                 return
             }
@@ -769,12 +792,25 @@ final class DownloadManager: ObservableObject {
             transport.acknowledge(receipt)
             await store.releaseDownloadReservation(token: receipt.token)
         case let .failed(token, domain, code, resumeData):
+            let wasInProcessAttempt = inProcessAttemptTokens.remove(token) != nil
             guard let i = index(token: token), ![.complete, .paused, .cancelled].contains(catalog.jobs[i].status) else { return }
             let job = catalog.jobs[i]
             transport.cancel(token: token)
             await store.releaseDownloadReservation(token: token)
             guard current(job) else { return }
-            if let resumeData { try? await persistence.saveResumeData(resumeData, jobID: job.id) }
+            // Background nsurlsessiond handoffs can fail with Cocoa 513 on
+            // sideloaded builds; switch the transport in-process and retry once.
+            if Self.isWritePermissionFailure(domain: domain, code: code),
+               !wasInProcessAttempt, !retriedInProcess.contains(job.id) {
+                retriedInProcess.insert(job.id)
+                activateInProcessFallback()
+                await requeue(job)
+                return
+            }
+            if let resumeData {
+                if wasInProcessAttempt { inProcessResumeJobIDs.insert(job.id) }
+                try? await persistence.saveResumeData(resumeData, jobID: job.id)
+            }
             guard current(job) else { return }
             if ConnectivityFailure.matches(NSError(domain: domain, code: code)) {
                 await fail(job: job, error: NSError(domain: domain, code: code))
@@ -782,12 +818,7 @@ final class DownloadManager: ObservableObject {
                 let hadResumeData = await persistence.resumeData(jobID: job.id) != nil
                 guard current(job) else { return }
                 if hadResumeData, job.retries < 1 {
-                    try? await persistence.saveResumeData(nil, jobID: job.id)
-                    guard current(job), let i = index(job.id) else { return }
-                    catalog.jobs[i].retries += 1
-                    catalog.jobs[i].attempt = nil
-                    catalog.jobs[i].status = .queued
-                    publish(); try? await persist(); schedule()
+                    await requeue(job)
                 } else { await fail(job: job, error: NSError(domain: domain, code: code)) }
             }
         case .backgroundEventsFinished:
@@ -833,6 +864,8 @@ final class DownloadManager: ObservableObject {
             }
             guard current(job) else { return }
             try await persist()
+            inProcessResumeJobIDs.remove(job.id)
+            retriedInProcess.remove(job.id)
             try? await persistence.saveResumeData(nil, jobID: job.id)
             if let token = job.token { await store.releaseDownloadReservation(token: token) }
             await mergeLibraryEntry(trackID: job.track.id, scope: job.accountScope)
@@ -881,6 +914,32 @@ final class DownloadManager: ObservableObject {
         networkRetries[id] = nil
     }
 
+    private func activateInProcessFallback() {
+        guard !inProcessFallback else { return }
+        inProcessFallback = true
+        transport.enableInProcessFallback()
+    }
+
+    private func requeue(_ job: DownloadJob, releaseToken: String? = nil) async {
+        inProcessResumeJobIDs.remove(job.id)
+        try? await persistence.saveResumeData(nil, jobID: job.id)
+        if let releaseToken { await store.releaseDownloadReservation(token: releaseToken) }
+        guard current(job), let i = index(job.id) else { return }
+        catalog.jobs[i].retries += 1
+        catalog.jobs[i].attempt = nil
+        catalog.jobs[i].status = .queued
+        publish(); try? await persist(); schedule()
+    }
+
+    private static func isWritePermissionFailure(domain: String, code: Int) -> Bool {
+        domain == NSCocoaErrorDomain && code == NSFileWriteNoPermissionError
+    }
+
+    private static func hasPreviousWritePermissionFailure(_ job: DownloadJob) -> Bool {
+        guard let message = job.errorMessage else { return false }
+        return message.contains("\(NSFileWriteNoPermissionError)")
+    }
+
     static func message(for error: Error) -> String {
         if let offline = error as? OfflineAudioError {
             switch offline {
@@ -900,6 +959,9 @@ final class DownloadManager: ObservableObject {
         }
         let error = error as NSError
         if error.code == NSURLErrorCannotFindHost || error.code == NSURLErrorDNSLookupFailed { return String(localized: "无法解析音源地址，请检查网络后重试") }
+        if isWritePermissionFailure(domain: error.domain, code: error.code) {
+            return String(localized: "无法写入本地文件（\(error.domain) \(String(error.code))），请检查存储权限后重试")
+        }
         return String(localized: "下载失败（\(error.domain) \(String(error.code))），请检查网络或账号权限后重试")
     }
 

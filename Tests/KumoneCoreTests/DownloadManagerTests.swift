@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 private final class FakeDownloadTransport: DownloadTransport {
-    struct Started { let resource: OfflineAudioResource; let token: String; let metered: Bool; let resumed: Bool }
+    struct Started { let resource: OfflineAudioResource; let token: String; let metered: Bool; let resumed: Bool; let inProcess: Bool }
     let inbox: URL
     let events: AsyncStream<DownloadTransportEvent>
     let continuation: AsyncStream<DownloadTransportEvent>.Continuation
@@ -13,6 +13,7 @@ private final class FakeDownloadTransport: DownloadTransport {
     var cancelled: [String] = []
     var existing: Set<String> = []
     var restoredReceivedBytes: [String: Int64] = [:]
+    var inProcessFallbackEnabled = false
     var beforeRestore: (() async -> Void)?
 
     init(inbox: URL) {
@@ -32,9 +33,11 @@ private final class FakeDownloadTransport: DownloadTransport {
             .map { try JSONDecoder().decode(CompletedDownload.self, from: Data(contentsOf: $0)) }
     }
     func start(resource: OfflineAudioResource, token: String, allowsMetered: Bool, resumeData: Data?) {
-        started.append(.init(resource: resource, token: token, metered: allowsMetered, resumed: resumeData != nil))
+        started.append(.init(resource: resource, token: token, metered: allowsMetered,
+                             resumed: resumeData != nil, inProcess: inProcessFallbackEnabled))
         existing.insert(token)
     }
+    func enableInProcessFallback() { inProcessFallbackEnabled = true }
     func pause(token: String) async -> Data? {
         guard existing.contains(token) else { return nil }
         cancel(token: token)
@@ -528,6 +531,9 @@ struct DownloadManagerTests {
         #expect(refusal.contains("检测到您的网络环境存在风险"))
         let code = DownloadManager.message(for: NSError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed))
         #expect(code.contains("\(NSURLErrorSecureConnectionFailed)"))
+        let writePermission = DownloadManager.message(for: NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError))
+        #expect(writePermission.contains("\(NSFileWriteNoPermissionError)"))
+        #expect(!writePermission.contains("账号") && !writePermission.contains("account"))
     }
 
     /// The CDN labels lossless FLAC as `audio/mpeg`; the MD5 and decode
@@ -1648,6 +1654,72 @@ struct DownloadManagerTests {
         #expect(try await h.store.record(id: h.fixture.descriptor.identity.id) == nil)
         #expect(try await h.store.record(id: cachedResource.descriptor.identity.id)?.state == .complete)
         #expect(h.transport.started.isEmpty)
+    }
+
+    @Test func writePermissionFailureSwitchesToInProcessFallbackAndRetries() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        await h.enqueue()
+        try await waitForDownload { h.transport.started.count == 1 }
+        let first = h.transport.started[0]
+        #expect(!first.inProcess)
+        h.transport.continuation.yield(.failed(token: first.token, domain: NSCocoaErrorDomain,
+            code: NSFileWriteNoPermissionError, resumeData: Data("stale-background-resume".utf8)))
+        try await waitForDownload { h.transport.started.count == 2 }
+        #expect(h.transport.inProcessFallbackEnabled)
+        let retry = h.transport.started[1]
+        #expect(retry.inProcess && !retry.resumed && retry.token != first.token)
+        try h.transport.finish(retry)
+        try await waitForDownload { h.manager.jobs.first?.status == .complete && h.manager.isDownloaded(trackID: h.track.id) }
+    }
+
+    @Test func repeatedWritePermissionFailureAfterFallbackStopsWithStorageMessage() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        await h.enqueue()
+        try await waitForDownload { h.transport.started.count == 1 }
+        h.transport.continuation.yield(.failed(token: h.transport.started[0].token, domain: NSCocoaErrorDomain,
+            code: NSFileWriteNoPermissionError, resumeData: nil))
+        try await waitForDownload { h.transport.started.count == 2 }
+        h.transport.continuation.yield(.failed(token: h.transport.started[1].token, domain: NSCocoaErrorDomain,
+            code: NSFileWriteNoPermissionError, resumeData: nil))
+        try await waitForDownload { h.manager.jobs.first?.status == .failed }
+        #expect(h.transport.started.count == 2)
+        #expect(h.manager.jobs.first?.errorMessage == DownloadManager.message(
+            for: NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)))
+    }
+
+    @Test func resumingPrevious513FailureEnablesFallbackAndDropsStaleResumeData() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
+        job.status = .failed
+        job.errorMessage = "下载失败（NSCocoaErrorDomain 513），请检查网络或账号权限后重试"
+        try await h.persistence.saveResumeData(Data("stale-background-resume".utf8), jobID: job.id)
+        try await h.persistence.save(DownloadCatalog(jobs: [job]))
+        await h.manager.start()
+        await h.manager.resumeAll(failedOnly: true)
+        try await waitForDownload { h.transport.started.count == 1 }
+        #expect(h.transport.inProcessFallbackEnabled)
+        #expect(h.transport.started[0].inProcess && !h.transport.started[0].resumed)
+        try h.transport.finish(h.transport.started[0])
+        try await waitForDownload { h.manager.jobs.first?.status == .complete }
+    }
+
+    @Test func inProcessFallbackTransportCompletesRealDownload() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        let server = try await AudioFixtureServer(fixture: h.fixture, mode: .sequential)
+        defer { server.stop() }
+        let transport = BackgroundDownloadTransport(inbox: h.root.appendingPathComponent("fallback-inbox"), backgroundIdentifier: nil)
+        transport.enableInProcessFallback()
+        let manager = DownloadManager(store: h.store, metadata: h.metadata, persistence: h.persistence, transport: transport,
+            accountScope: "test-account", resolver: { _, _, _ in h.fixture.resource(url: server.url) }, metadataFetcher: { _, _ in })
+        defer { manager.shutdown(); transport.shutdown() }
+        manager.setNetwork(.init(connected: true, expensive: false, constrained: false))
+        await manager.enqueue(track: h.track, quality: "exhigh", allowsMetered: false)
+        try await waitForDownload { manager.jobs.first?.status == .complete && !manager.offlineTracks.isEmpty }
+        #expect(manager.offlineTracks.first?.byteCount == h.fixture.descriptor.byteCount)
     }
 
 }
