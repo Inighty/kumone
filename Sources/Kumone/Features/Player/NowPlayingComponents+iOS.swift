@@ -269,6 +269,8 @@ final class NowPlayingScrubberView: UIView, NowPlayingDragExclusive {
     private var duration: TimeInterval = 0
     private var isDragging = false
     private var dragProgress: TimeInterval = 0
+    private var pressGesture: UILongPressGestureRecognizer!
+    private var panGesture: UIPanGestureRecognizer!
     /// Height: 14 track + 5 + label.
     static let height: CGFloat = 14 + 5 + 13
 
@@ -304,6 +306,8 @@ final class NowPlayingScrubberView: UIView, NowPlayingDragExclusive {
         press.minimumPressDuration = 0
         press.delegate = self
         pan.delegate = self
+        pressGesture = press
+        panGesture = pan
         trackArea.addGestureRecognizer(press)
         trackArea.addGestureRecognizer(pan)
 
@@ -393,7 +397,8 @@ final class NowPlayingScrubberView: UIView, NowPlayingDragExclusive {
         case .began: begin(at: x)
         case .changed: if isDragging { drag(to: x); update() }
         case .ended: end()
-        case .cancelled, .failed: end()
+        case .cancelled, .failed:
+            if panGesture.state != .began && panGesture.state != .changed { end() }
         default: break
         }
     }
@@ -402,8 +407,10 @@ final class NowPlayingScrubberView: UIView, NowPlayingDragExclusive {
         let x = pan.location(in: trackArea).x
         switch pan.state {
         case .began: begin(at: x)
-        case .changed: drag(to: x); update()
-        case .ended, .cancelled, .failed: end()
+        case .changed: if isDragging { drag(to: x); update() }
+        case .ended: end()
+        case .cancelled, .failed:
+            if pressGesture.state != .began && pressGesture.state != .changed { end() }
         default: break
         }
     }
@@ -776,8 +783,12 @@ final class NowPlayingArtworkView: UIControl {
     /// Shrinks to 0.95 while paused (`AppAnimation.bouncy`).
     var scalesWhenPaused = true
     private var albumID: Int?
+    private var radioID: Int?
     /// When set, taps go here instead of opening the album.
     var onTap: (() -> Void)?
+
+    /// Whether tapping this cover performs an action (custom tap, album, or podcast).
+    var canOpenDestination: Bool { onTap != nil || albumID != nil || radioID != nil }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -843,23 +854,34 @@ final class NowPlayingArtworkView: UIControl {
         animator.startAnimation()
     }
 
-    /// The album this cover opens, when `openAlbumOnArtworkClick` is on.
+    /// The album (or podcast, for episodes) this cover opens when
+    /// `openAlbumOnArtworkClick` is on.
     func setAlbum(of track: Track?, opensAlbum: Bool) {
-        if opensAlbum, let album = track?.album, album.id > 0, !album.name.isEmpty {
+        if opensAlbum, let radio = track?.podcastRadioID {
+            albumID = nil
+            radioID = radio
+            isAccessibilityElement = true
+            accessibilityTraits = .button
+            accessibilityLabel = track.map { String(localized: "打开播客：\($0.album.name)") }
+        } else if opensAlbum, let album = track?.album, album.id > 0, !album.name.isEmpty {
             albumID = album.id
+            radioID = nil
             isAccessibilityElement = true
             accessibilityTraits = .button
             accessibilityLabel = String(localized: "打开专辑：\(album.name)")
         } else {
             albumID = nil
+            radioID = nil
             isAccessibilityElement = onTap != nil
             accessibilityLabel = nil
         }
     }
 
-    @objc private func tapped() {
+    @objc func tapped() {
         if let onTap {
             onTap()
+        } else if let radioID {
+            AppRouter.shared.open(.radio(radioID))
         } else if let albumID {
             AppRouter.shared.open(.album(albumID))
         }
